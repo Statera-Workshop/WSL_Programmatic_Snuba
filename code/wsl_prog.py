@@ -30,6 +30,10 @@ NOTES = {
                    "votes (mean over triplets), naive-Bayes posterior",
     "weasel": "WeaSEL (Cachay et al. 2021): encoder MLP on [LF votes, features] -> softmax LF weights (temperature "
               "1/sqrt(10)) -> soft labels; end model MLP; symmetric cross entropy, each side with a stop-gradient",
+    "astra": "ASTRA (Karamanolakis et al. 2021): student MLP + rule attention network (per-LF attention from the "
+             "student's hidden layer, sigmoid); teacher soft label = attention-weighted LF votes + uniform student "
+             "vote, trained on the 100-crop dev set (CE) and on the unlabelled crops (minimum entropy); the student "
+             "is self-trained on the teacher's soft labels; 5 rounds",
 }
 
 
@@ -153,7 +157,8 @@ def main():
     a = ap.parse_args()
     s = seed()
     m = a.model
-    run = make_run(f"wsl_{m}", "WSL_A", "S-train" if m == "weasel" else "S-fit", a.max_min)
+    run = make_run(f"wslb_{m}" if m == "astra" else f"wsl_{m}", "WSL_B" if m == "astra" else "WSL_A",
+                   "S-train" if m in ("weasel", "astra") else "S-fit", a.max_min)
     try:
         z = np.load(DATA / "crop36_r18.npz")
     except FileNotFoundError as e:
@@ -187,6 +192,58 @@ def main():
         L2 = snuba(Xd, yd, Xu, rng)
         p, acc = em_label_model(L2)
         notes += f"; Snuba heuristics: {L2.shape[1]}, coverage {(L2 != 0).mean():.2f}"
+    elif m == "astra":
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        torch.manual_seed(s)
+        xu, xd = torch.from_numpy(Xu).float(), torch.from_numpy(Xd).float()
+        Lu = torch.from_numpy(L).float()
+        Ld = torch.from_numpy(lfs(Xd, yd, Xd, np.random.default_rng(777))).float()
+        ydt = torch.from_numpy(yd).long()
+        body, head = nn.Sequential(nn.Linear(50, 64), nn.ReLU()), nn.Linear(64, 2)
+        att = nn.Linear(64, L.shape[1])
+        so = torch.optim.Adam(list(body.parameters()) + list(head.parameters()), 1e-3)
+        ta = torch.optim.Adam(att.parameters(), 1e-3)
+
+        def teacher(x, lv):
+            hcur = body(x).detach()
+            aw = torch.sigmoid(att(hcur)) * (lv != 0).float()
+            votes = torch.stack([(lv == -1).float(), (lv == 1).float()], 2)            # [N, n, 2]
+            ps = F.softmax(head(hcur), 1)
+            sc = (aw[..., None] * votes).sum(1) + ps
+            return sc / sc.sum(1, keepdim=True).clamp_min(1e-8)
+        step = 0
+        for rnd in range(5):
+            for k in range(a.steps // 10):                                               # teacher (RAN)
+                i = torch.from_numpy(rng.choice(len(xu), 256)).long()
+                q = teacher(xu[i], Lu[i])
+                qd = teacher(xd, Ld)
+                lt = F.nll_loss(qd.clamp_min(1e-8).log(), ydt) - 0.1 * (q * q.clamp_min(1e-8).log()).sum(1).mean()
+                ta.zero_grad()
+                lt.backward()
+                ta.step()
+                if step % 25 == 0:
+                    run.log(step, loss=lt.item())
+                step += 1
+            with torch.no_grad():
+                Q = teacher(xu, Lu)
+            for k in range(a.steps // 10):                                               # student
+                i = torch.from_numpy(rng.choice(len(xu), 256)).long()
+                ls = -(Q[i] * F.log_softmax(head(body(xu[i])), 1)).sum(1).mean() + \
+                    F.cross_entropy(head(body(xd)), ydt)
+                so.zero_grad()
+                ls.backward()
+                so.step()
+        with torch.no_grad():
+            pte = head(body(torch.from_numpy(Xte).float())).argmax(1).numpy()
+        val = float((pte == yte).mean())
+        conv = loss_decreased(run)
+        ok = conv and val > ref
+        reason = "converged, above majority vote" if ok else ("no loss decrease" if not conv else
+                                                              "not above majority vote")
+        return finish(run, "pass" if ok else "fail", reason, "test accuracy (binary)", val, ref,
+                      notes + "; logged loss = rule attention network loss")
     else:
         import torch
         import torch.nn as nn
