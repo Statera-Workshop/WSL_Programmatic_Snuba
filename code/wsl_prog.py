@@ -34,6 +34,16 @@ NOTES = {
              "student's hidden layer, sigmoid); teacher soft label = attention-weighted LF votes + uniform student "
              "vote, trained on the 100-crop dev set (CE) and on the unlabelled crops (minimum entropy); the student "
              "is self-trained on the teacher's soft labels; 5 rounds",
+    "skweak": "skweak (Lison et al. 2021) aggregation for non-sequential data: naive-Bayes generative model with a full "
+              "emission table per LF (vote in {-1, abstain, +1} given the class, abstains modelled), initialised "
+              "from majority-vote posteriors, EM 50 iterations",
+    "implyloss": "ImpLyLoss (Awasthi et al. 2020): classifier f and rule network g_j(x) (does rule j's label hold "
+                 "for x); labelled dev crops: CE on f + BCE on g for the rules that fire; unlabelled: implication "
+                 "loss -log(1 - g_j(x) (1 - P_f(l_j | x))) over fired rules (weight 1)",
+    "spear": "SPEAR joint learning (Maheshwari et al. 2021, JL): feature model f (MLP) + differentiable graphical "
+             "model (per-LF agree / disagree log-potentials, class prior), trained jointly: CE of both on the dev "
+             "crops + symmetric KL between them on the unlabelled crops + LF quality guide (precision >= 0.6 "
+             "prior as an L2 pull on the potentials)",
 }
 
 
@@ -157,8 +167,9 @@ def main():
     a = ap.parse_args()
     s = seed()
     m = a.model
-    run = make_run(f"wslb_{m}" if m == "astra" else f"wsl_{m}", "WSL_B" if m == "astra" else "WSL_A",
-                   "S-train" if m in ("weasel", "astra") else "S-fit", a.max_min)
+    B = ("astra", "skweak", "implyloss", "spear")
+    run = make_run(f"wslb_{m}" if m in B else f"wsl_{m}", "WSL_B" if m in B else "WSL_A",
+                   "S-train" if m in ("weasel", "astra", "implyloss", "spear") else "S-fit", a.max_min)
     try:
         z = np.load(DATA / "crop36_r18.npz")
     except FileNotFoundError as e:
@@ -192,6 +203,81 @@ def main():
         L2 = snuba(Xd, yd, Xu, rng)
         p, acc = em_label_model(L2)
         notes += f"; Snuba heuristics: {L2.shape[1]}, coverage {(L2 != 0).mean():.2f}"
+    elif m == "skweak":
+        V = np.stack([(L == -1), (L == 0), (L == 1)], 2).astype(float)            # [N, n, 3]
+        p = majority(L)
+        for _ in range(50):
+            post = np.stack([1 - p, p], 1)                                         # [N, 2]
+            em = np.einsum("nc,njv->cjv", post, V) + 1.0                           # Laplace smoothing
+            em = em / em.sum(2, keepdims=True)
+            pri = post.mean(0)
+            ll = np.log(pri)[None] + np.einsum("njv,cjv->nc", V, np.log(em))
+            ll = ll - ll.max(1, keepdims=True)
+            pp = np.exp(ll)
+            p = pp[:, 1] / pp.sum(1)
+        acc = em[1, :, 2] / (em[1, :, 2] + em[0, :, 2])
+    elif m in ("implyloss", "spear"):
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        torch.manual_seed(s)
+        xu, xd = torch.from_numpy(Xu).float(), torch.from_numpy(Xd).float()
+        Lu = torch.from_numpy(L).float()
+        Ld = torch.from_numpy(lfs(Xd, yd, Xd, np.random.default_rng(777))).float()
+        ydt = torch.from_numpy(yd).long()
+        nl = L.shape[1]
+        f = nn.Sequential(nn.Linear(50, 64), nn.ReLU(), nn.Linear(64, 2))
+        if m == "implyloss":
+            gnet = nn.Sequential(nn.Linear(50 + nl, 64), nn.ReLU(), nn.Linear(64, nl))
+            params = list(f.parameters()) + list(gnet.parameters())
+            rule_lab = lambda lv: (lv > 0).long()                                     # noqa: E731
+        else:
+            th = nn.Parameter(torch.zeros(nl, 2))                                    # agree / disagree potentials
+            prior_ = nn.Parameter(torch.zeros(2))
+            params = list(f.parameters()) + [th, prior_]
+
+            def gm(lv):
+                vote1, vote0 = (lv == 1).float(), (lv == -1).float()
+                s1 = (vote1 * th[:, 0] + vote0 * th[:, 1]).sum(1) + prior_[1]
+                s0 = (vote0 * th[:, 0] + vote1 * th[:, 1]).sum(1) + prior_[0]
+                return torch.stack([s0, s1], 1)
+        opt = torch.optim.Adam(params, 1e-3)
+        for step in range(a.steps):
+            i = torch.from_numpy(rng.choice(len(xu), 256)).long()
+            if m == "implyloss":
+                fired_d = (Ld != 0).float()
+                cov_ok = (rule_lab(Ld) == ydt[:, None]).float()
+                gd = gnet(torch.cat([xd, (Ld != 0).float()], 1))
+                loss = F.cross_entropy(f(xd), ydt) + \
+                    (F.binary_cross_entropy_with_logits(gd, cov_ok, reduction="none") * fired_d).sum() / \
+                    fired_d.sum().clamp_min(1)
+                lu = Lu[i]
+                fired = (lu != 0).float()
+                pf = F.softmax(f(xu[i]), 1)
+                pl = torch.where(lu > 0, pf[:, 1:2].expand_as(lu), pf[:, :1].expand_as(lu))
+                gu = torch.sigmoid(gnet(torch.cat([xu[i], fired], 1)))
+                imp = -torch.log((1 - gu * (1 - pl)).clamp_min(1e-6)) * fired
+                loss = loss + imp.sum() / fired.sum().clamp_min(1)
+            else:
+                loss = F.cross_entropy(f(xd), ydt) + F.cross_entropy(gm(Ld), ydt)
+                lf_, lg_ = F.log_softmax(f(xu[i]), 1), F.log_softmax(gm(Lu[i]), 1)
+                loss = loss + 0.5 * (F.kl_div(lf_, lg_.exp().detach(), reduction="batchmean") +
+                                     F.kl_div(lg_, lf_.exp().detach(), reduction="batchmean"))
+                loss = loss + 1e-3 * ((th[:, 0] - th[:, 1] - np.log(0.6 / 0.4)).clamp(max=0) ** 2).sum()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            if step % 25 == 0:
+                run.log(step, loss=loss.item())
+        with torch.no_grad():
+            pte = f(torch.from_numpy(Xte).float()).argmax(1).numpy()
+        val = float((pte == yte).mean())
+        conv = loss_decreased(run)
+        ok = conv and val > ref
+        reason = "converged, above majority vote" if ok else ("no loss decrease" if not conv else
+                                                              "not above majority vote")
+        return finish(run, "pass" if ok else "fail", reason, "test accuracy (binary)", val, ref,
+                      notes + "; feature model on the PCA features, dev crops used as the labelled set")
     elif m == "astra":
         import torch
         import torch.nn as nn
